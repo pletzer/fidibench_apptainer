@@ -1,5 +1,6 @@
 # Shared body for the fidibench upwindMpiCxx PBS jobs; sourced by run_<tool>_<N>node.pbs.
 # Expects: TOOL (gcc|oneapi), NODES. Optional env: PPN, NUMCELLS, NSTEPS, REPEAT.
+# Optional overrides for special tests (e.g. bench_net): PIN_LIST (Intel MPI core list), MAP_ARGS (Open MPI map/bind options).
 #
 # Machine (Cascade xd225v): 2 x AMD EPYC 9654, 96 cores/socket, SMT on => 384 hw threads,
 #   NUMA node = socket, one NDR-200 IB port (mlx5_0). SMT siblings are cpu i and i+192.
@@ -61,13 +62,13 @@ oneapi)
   # socket 0 then socket 1 => PPN/2 ranks per socket. shm inside a node, OFI between nodes.
   # Explicit core list: PPN/2 physical cores on each socket (socket 0 = cpus 0-95, socket 1 = 96-191;
   # SMT siblings are cpu+192 and stay idle). Plain "compact" would put 96 ranks on socket 0 first.
-  H=$((PPN/2)); PL="0-$((H-1)),96-$((96+H-1))"
+  H=$((PPN/2)); PL=${PIN_LIST:-"0-$((H-1)),96-$((96+H-1))"}   # PIN_LIST overrides the default core list
   LAUNCH="export FI_PROVIDER=verbs I_MPI_PIN=1 I_MPI_PIN_PROCESSOR_LIST=$PL I_MPI_DEBUG=5 I_MPI_FABRICS=shm:ofi
   mpiexec -hostfile $W/hostfile.impi -n $NP -ppn $PPN -bootstrap ssh -bootstrap-exec $W/pbsdsh_exec.sh $EXE $ARGS" ;;
 gcc)
   # Open MPI 5 (PRRTE). ppr:PPN/2:package puts PPN/2 ranks on every socket of every node,
   # bind-to core pins each rank to one physical core (both SMT siblings left to that rank).
-  LAUNCH="mpiexec --hostfile $W/hostfile.ompi -n $NP --map-by ppr:$((PPN/2)):package --bind-to core --report-bindings \
+  LAUNCH="mpiexec --hostfile $W/hostfile.ompi -n $NP ${MAP_ARGS-"--map-by ppr:$((PPN/2)):package --bind-to core --report-bindings"} \
     --prtemca plm_ssh_agent $W/pbsdsh_exec.sh --prtemca plm_ssh_no_tree_spawn 1 \
     ${OMPI_MCA_ARGS---mca pml ucx --mca btl ^openib,tcp} $EXE $ARGS" ;;
 esac

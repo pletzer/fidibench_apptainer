@@ -1,0 +1,10 @@
+#!/bin/bash
+#PBS -N fidi-bw-2n
+#PBS -P reannz40001
+#PBS -l select=2:ncpus=384:mpiprocs=1:mem=100gb
+#PBS -l place=scatter:excl
+#PBS -l walltime=00:20:00
+#PBS -k oe
+# Ping-pong latency and streaming bandwidth between 2 ranks: one per node (InfiniBand), plus a TCP control. See bench_net.sh.
+export MODE=inter
+source "${PBS_O_WORKDIR}/pbs/bench_net.sh"

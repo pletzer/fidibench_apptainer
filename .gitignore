@@ -1,0 +1,5 @@
+cascade/logs/
+cascade/runs/
+cascade/build-*/
+cascade/mpitest/mpitest_*
+cascade/mpitest/mpibench_*

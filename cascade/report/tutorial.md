@@ -72,11 +72,11 @@ The image's MPI selects transports at run time from what it can see, so the imag
   * The InfiniBand device files in `/dev/infiniband` must be visible in the container (Apptainer exposes `/dev` entries by default here).
   * The image needs UCX and/or libfabric built with the matching user-space InfiniBand drivers (`rdma-core`/`mlx5`, `verbs`). Without them the MPI quietly falls back to TCP over Ethernet, which runs but is far slower.
   * Select the transport explicitly rather than trusting auto-detection: Open MPI `--mca pml ucx --mca btl ^openib,tcp` (this forbids the TCP fallback); Intel MPI `I_MPI_FABRICS=shm:ofi` plus `FI_PROVIDER=<provider>`.
-  * Then **verify it**: `I_MPI_DEBUG=5` names the libfabric provider; for Open MPI, a run that fails with the TCP excluded tells you UCX could not initialise (it won't silently go slow). A bandwidth or latency test between two nodes (for example the OSU micro-benchmarks) is the real check.
+  * Then **verify it**: `I_MPI_DEBUG=5` names the libfabric provider; for Open MPI, a run that fails with the TCP excluded tells you UCX could not initialise (it won't silently go slow). A bandwidth or latency test between two nodes is the real check: `mpitest/mpibench.c` with the jobs `pbs/bench_net_1node.pbs` and `pbs/bench_net_2node.pbs` (Part B, step B6b) does this, and also runs a deliberate TCP control so you can see what the slow path looks like. The OSU micro-benchmarks do the same job if you have them.
 * **Inside a node:**
   * Both MPIs use shared memory between ranks on the same node (`shm` in Intel MPI, UCX or the shared-memory component in Open MPI). Because the container shares the host's kernel and `/dev/shm`, this normally works without extra steps.
   * Single-copy mechanisms (CMA/XPMEM/knem) that speed up large messages may be restricted by container namespaces or by a kernel module the image cannot reach. If large intra-node messages are slow, investigate this.
-* **What was and was not checked on Cascade:** the inter-node transport was selected explicitly (UCX for Open MPI, libfabric `verbs` for Intel MPI) and for Intel MPI the provider was checked in the `I_MPI_DEBUG` output (the Open MPI run excludes TCP, but I did not record a separate confirmation that UCX used InfiniBand). Both toolchains scaled well. The intra-node single-copy mechanism was **not** examined, and no point-to-point bandwidth or latency test was run.
+* **What was and was not checked on Cascade:** the inter-node transport was selected explicitly (UCX for Open MPI, libfabric `verbs` for Intel MPI) and for Intel MPI the provider was checked in the `I_MPI_DEBUG` output (the Open MPI run excludes TCP, but I did not record a separate confirmation that UCX used InfiniBand). Both toolchains scaled well. Afterwards a point-to-point bandwidth and latency test was run (section C6b): it confirms InfiniBand between nodes for both toolchains. It also shows that UCX has shared-memory and CMA transports available inside the node; for Intel MPI the intra-node transport is not named in its output.
 
 ## A2. Prerequisites and conventions
 
@@ -338,6 +338,17 @@ qsub -v NUMCELLS=384,NSTEPS=5,REPEAT=1 pbs/run_gcc_2node.pbs
 
 Then apply the checklist of A7.
 
+## B6b. Step 5b — Measuring latency and bandwidth
+
+To measure the transports instead of inferring them, submit the two benchmark jobs:
+
+```bash
+qsub pbs/bench_net_1node.pbs     # 2 ranks on one node: shared memory
+qsub pbs/bench_net_2node.pbs     # 1 rank on each of 2 nodes: the network, plus a TCP control
+```
+
+`pbs/bench_net.sh` compiles `mpitest/mpibench.c` inside each image and launches it with the same `pbsdsh` machinery as the application. The output (in the job's output file) is a table of one-way latency and streaming bandwidth against message size, preceded by a line naming the host of each rank, and followed by "transport evidence": the UCX transport list for Open MPI or the libfabric provider and NIC pinning for Intel MPI. The 2-node job also runs Open MPI forced onto TCP as a control. `run_common.sh` takes the optional overrides `PIN_LIST` and `MAP_ARGS` so that the benchmark can pin its ranks differently from the application.
+
 ## B7. Step 6 — Troubleshooting (PBS)
 
 | Symptom | Likely cause | Fix |
@@ -356,6 +367,7 @@ qsub -v TOOL=gcc pbs/build.pbs ; qsub -v TOOL=oneapi pbs/build.pbs   # build
 qsub pbs/debug_mpitest.pbs                                            # smoke test
 qsub pbs/run_{gcc,oneapi}_{1,2}node.pbs                               # production runs
 qstat -u $USER ;  tail -f logs/run-gcc_2node-<jobid>.log              # monitor
+qsub pbs/bench_net_1node.pbs ; qsub pbs/bench_net_2node.pbs           # latency/bandwidth: intra-node, inter-node
 ```
 
 ---
@@ -436,6 +448,33 @@ mpiexec -hostfile hostfile.impi -n 256 -ppn 128 \
 Every run gave check sum 1. Going from one to two nodes speeds the code up by about 1.8–2.1× (min / median speed-ups: 1.81 / 1.82 for GCC, 2.00 / 2.06 for oneAPI), and both toolchains are within about 5% of each other. The cause of the repeat-to-repeat spread was not found; the first repeat of a job is often the slowest.
 
 *Not tried:* ranks are balanced across sockets but not across the 12 L3 cache domains (CCDs) of each socket; with 64 ranks per socket only 8 of 12 CCDs are used. Spreading ranks over all CCDs might help this memory-bound code.
+
+## C6b. Step 5b — Measured latency and bandwidth
+
+Run with `pbs/bench_net_1node.pbs` and `pbs/bench_net_2node.pbs` (jobs 8012391 and 8012392). **Each number is from a single run**, with the two ranks pinned to cores 0 and 1 of one socket (intra-node) or core 0 of each node (inter-node). Latency is half the ping-pong round trip; bandwidth is streaming with 32 messages in flight.
+
+**Between two nodes (`xd225v224` and `xd225v226`):**
+
+| | Latency, 1 B (µs) | Bandwidth, 32 KiB | 256 KiB | 16 MiB (GB/s) | Transport reported |
+|---|---|---|---|---|---|
+| GCC + Open MPI (UCX) | 1.34 | 21.4 | 24.2 | 24.8 | `rc_mlx5/mlx5_0:1` |
+| oneAPI + Intel MPI (`verbs`) | 1.9–2.1 | 17.5 | 20.1 | 21.6 | `verbs;ofi_rxm`, NIC `mlx5_0` |
+| *Control: Open MPI on TCP* | 18 | 1.6 | 2.6 | 3.4 | (TCP sockets) |
+
+* Both real runs use InfiniBand. 24.8 GB/s is essentially the 200 Gb/s line rate. The TCP control has about 13× the latency and 7× less bandwidth, so a silent fall-back to TCP would be obvious. The network interface used by the TCP control was not recorded.
+* Intel MPI is about 20% lower in streaming bandwidth, and clearly slower in large-message ping-pong (1252 µs against 683 µs for 16 MiB). The application runs (C6) did not show a difference of that size, but this is a reason not to assume the two stacks are equivalent.
+
+**Inside one node (two ranks on one socket):**
+
+| | Latency, 1 B (µs) | Bandwidth, 4 KiB (GB/s) | 256 KiB | 16 MiB | Transport reported |
+|---|---|---|---|---|---|
+| GCC + Open MPI (UCX) | 0.16 | 12.9 | 27.1 | 23.1 | `sysv` (shared memory) and `cma`, available |
+| oneAPI + Intel MPI | 0.16–0.22 | 8.3 | 11.6 | 12.2 | not named in the output |
+
+* UCX lists shared memory (`sysv`) and CMA among its intra-node transports, so single-copy transfers are not blocked by the container here. The 256 KiB peak is probably a cache effect.
+* Intel MPI gets about half of Open MPI's large-message intra-node bandwidth. The cause was not investigated.
+
+*Limits:* one run each, one core pair, no cross-socket pair, no repeats, and no comparison against a host MPI (the hybrid model of A1).
 
 ## C7. Step 6 — Troubleshooting (Cascade)
 
