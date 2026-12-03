@@ -94,11 +94,12 @@ cp -r /path/to/fidibench_apptainer/cascade/pbs /path/to/fidibench_apptainer/casc
 mkdir -p logs runs
 ```
 
-Then name the toolchain and its image. `TOOL` is `gcc` (Open MPI) or `oneapi` (Intel MPI); the rest of the tutorial uses these three variables:
+Then name the toolchain and its image. `TOOL` is `gcc` (Open MPI) or `oneapi` (Intel MPI); the rest of the tutorial uses these variables:
 
 ```bash
 export TOOL=gcc                                         # or: oneapi
-export SIF=/path/to/sifs/$TOOL/bisicles-deps.sif       # the image for that toolchain
+export SIFS=/path/to/sifs                              # directory holding the images, one sub-directory per toolchain
+export SIF=$SIFS/$TOOL/bisicles-deps.sif               # the image for that toolchain
 export SRC=$TOP/fidibench BLD=$TOP/build-$TOOL          # source tree and one build directory per toolchain
 ```
 
@@ -156,11 +157,13 @@ Use `lscpu` or `numactl -H` on a compute node to find your core numbering, numbe
 
 **Do this before running the real application.** A broken multi-node setup often doesn't fail: it quietly runs everything on one node and looks "slow" or "hung". (This happened to us.)
 
-`mpitest/mpitest.c` is a tiny program: every rank prints its number and host name, then does an `MPI_Allreduce` and a ring exchange. Build it with each image's MPI compiler (`mpicc` for Open MPI and `mpiicx` for Intel MPI are typical names; check what your images provide, as I did not record the exact commands used originally):
+`mpitest/mpitest.c` is a tiny program: every rank prints its number and host name, then does an `MPI_Allreduce` and a ring exchange. Build it once with each image's MPI compiler. `mpicc` exists in both images (in the oneAPI image it wraps `icx`), so one loop covers both toolchains. `SIFS` is the directory holding the images (set in A2):
 
 ```bash
-apptainer exec --cleanenv -B /reannz,$TOP sifs/gcc/bisicles-deps.sif    mpicc  mpitest/mpitest.c -o mpitest/mpitest_gcc
-apptainer exec --cleanenv -B /reannz,$TOP sifs/oneapi/bisicles-deps.sif mpiicx mpitest/mpitest.c -o mpitest/mpitest_oneapi
+for t in gcc oneapi; do
+  apptainer exec --cleanenv -B /reannz,"$TOP" "$SIFS/$t/bisicles-deps.sif" \
+    mpicc "$TOP/mpitest/mpitest.c" -o "$TOP/mpitest/mpitest_$t"
+done
 ```
 
 Run it on 2 nodes × 4 ranks (the scheduler-specific way is in Part B). **A correct result shows ranks on two different host names and a matching allreduce:**
