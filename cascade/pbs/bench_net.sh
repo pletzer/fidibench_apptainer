@@ -8,6 +8,8 @@ cd "${PBS_O_WORKDIR:?}"; TOP=$PBS_O_WORKDIR
 SIFS=/home/pletzeralex/reannz40001/pletzeralex/ASP/sifs
 JID=${PBS_JOBID%%.*}
 mkdir -p logs runs mpitest
+# keep a local copy of everything printed (PBS "-k oe" would leave it in the home directory)
+exec > >(tee "$TOP/logs/bench-$MODE-$JID.log") 2>&1
 
 case $MODE in
 inter) NODES=2; PPN=1; PIN="0";   MAP="--map-by ppr:1:node --bind-to core --report-bindings" ;;

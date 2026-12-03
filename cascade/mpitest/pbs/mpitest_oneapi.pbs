@@ -1,0 +1,10 @@
+#!/bin/bash
+#PBS -N mpitest-oneapi
+#PBS -P reannz40001
+#PBS -l select=2:ncpus=384:mpiprocs=4:mem=100gb
+#PBS -l place=scatter:excl
+#PBS -l walltime=00:10:00
+#PBS -k oe
+# 2-node MPI smoke test (hello + allreduce + ring), oneapi toolchain. Submit from cascade/: qsub mpitest/pbs/mpitest_oneapi.pbs
+export TOOL=oneapi
+source "${PBS_O_WORKDIR}/mpitest/pbs/mpitest_common.sh"

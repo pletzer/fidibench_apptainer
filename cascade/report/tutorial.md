@@ -284,10 +284,11 @@ source "${PBS_O_WORKDIR}/pbs/run_common.sh"
 ## B4. Step 3 — Running the smoke test
 
 ```bash
-qsub pbs/debug_mpitest.pbs
+qsub mpitest/pbs/mpitest_gcc.pbs
+qsub mpitest/pbs/mpitest_oneapi.pbs
 ```
 
-It requests 2 nodes with 4 ranks each and runs both `mpitest` binaries from A5. Read the job's output file and check for two host names.
+Each job requests 2 nodes with 4 ranks each, compiles `mpitest.c` in its image (A5), runs it through the same `pbsdsh` launcher as the application, and ends with a `PASS` or `FAIL` line: PASS means 8 ranks ran on two different hosts and the allreduce was correct. The full output is saved in `logs/mpitest-<tool>-<jobid>.log`. (`pbs/debug_mpitest.pbs` is an older job that runs both toolchains without the PASS/FAIL check.)
 
 ## B5. Step 4 — The launch, piece by piece
 
@@ -357,9 +358,12 @@ qsub -v NUMCELLS=384,NSTEPS=5,REPEAT=1 pbs/run_gcc_2node.pbs
 |---|---|
 | `logs/run-<tool>_<N>node-<jobid>.log` | summary: exit code, timing and check-sum lines |
 | `runs/<tool>_<N>node-<jobid>/rep<k>.out` / `.err` | full stdout / stderr of repeat *k* |
+| `logs/mpitest-<tool>-<jobid>.log`, `logs/bench-<intra\|inter>-<jobid>.log` | everything the smoke-test and benchmark jobs print, including the `PASS`/`FAIL` line and the results tables |
 | `runs/…/wrapper.log`, `pbsdsh.log` | what the launcher asked of the wrapper — **start here if a multi-node job hangs** |
 
 Then apply the checklist of A7.
+
+**Where the job's own stdout/stderr goes:** the headers use `#PBS -k oe`, which makes PBS keep the job's output files in your **home directory** (named `<jobname>.o<jobid>` and `.e<jobid>`), not where you submitted from. The scripts therefore also write their own copy under `logs/` with `tee`, as listed above, so you don't need to look in your home directory. To make PBS return the files to the submission directory instead, remove the `-k oe` line (you then cannot `tail` them while the job runs).
 
 ## B6b. Step 5b — Measuring latency and bandwidth
 
