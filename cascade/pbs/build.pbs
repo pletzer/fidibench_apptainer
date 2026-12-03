@@ -1,0 +1,25 @@
+#!/bin/bash
+#PBS -N fidi-build
+#PBS -P reannz40001
+#PBS -l select=1:ncpus=16:mem=32gb
+#PBS -l walltime=00:30:00
+#PBS -k oe
+# Build fidibench (upwindMpiCxx) inside the apptainer image of the requested toolchain.
+#   qsub -v TOOL=gcc    pbs/build.pbs   # GCC + OpenMPI 5
+#   qsub -v TOOL=oneapi pbs/build.pbs   # icpx + Intel MPI
+cd "${PBS_O_WORKDIR:?}"
+TOOL=${TOOL:?set -v TOOL=gcc|oneapi}
+TOP=$PBS_O_WORKDIR
+SIF=/home/pletzeralex/reannz40001/pletzeralex/ASP/sifs/$TOOL/bisicles-deps.sif
+SRC=$TOP/fidibench
+BLD=$TOP/build-$TOOL
+mkdir -p "$BLD"
+exec > >(tee "$TOP/logs/build-$TOOL.log") 2>&1
+# --cleanenv: keep the host environment out of the container
+apptainer exec --cleanenv -B "$TOP" "$SIF" bash -c "
+  set -e
+  cd $BLD
+  cmake $SRC -DCMAKE_BUILD_TYPE=Release -DOPT_FLAGS='-O3 -march=znver4'
+  make -j${NCPUS:-16} upwindMpiCxx
+  ls -l upwind/cxx/upwindMpiCxx
+"

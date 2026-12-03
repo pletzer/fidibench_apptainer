@@ -1,0 +1,119 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{listings,booktabs,xcolor,hyperref,caption}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,frame=single,columns=fullflexible,
+  keywordstyle=\color{blue},commentstyle=\color{gray},language=bash,showstringspaces=false}
+\title{Running an Apptainer MPI code over several nodes on Cascade\\
+\large FIDIBench \texttt{upwindMpiCxx} with GCC/Open~MPI and oneAPI/Intel~MPI}
+\author{}\date{3 December 2026}
+\sloppy\emergencystretch=3em
+\begin{document}\maketitle
+
+\section{Summary}
+FIDIBench's \texttt{upwind/cxx/upwindMpiCxx} was built with two Apptainer images,
+\texttt{sifs/gcc} (GCC, Open~MPI~5.0.11) and \texttt{sifs/oneapi} (icpx, Intel~MPI~2021.19), and
+run on one and two Cascade nodes under PBS Pro. Everything, including \texttt{mpirun}
+itself, runs \emph{inside} the container; the only things taken from the host are the PBS
+task-manager client (\texttt{pbsdsh}) and the InfiniBand device. All 20 production runs
+completed with the expected check sum of 1 (Table~\ref{tab:res}).
+
+\section{Machine and placement}
+A Cascade compute node (\texttt{xd225v*}) has two AMD EPYC~9654 sockets of 96 cores each, SMT on
+(384 hardware threads; SMT sibling of CPU $i$ is $i+192$), one NUMA node per socket, and one
+200~Gb/s NDR InfiniBand port (\texttt{mlx5\_0}). ssh between compute nodes is refused, so
+MPI cannot start remote daemons the usual way (Section~\ref{sec:launch}).
+
+Placement used: whole nodes (\texttt{place=scatter:excl}), one rank per physical core, the same number
+of ranks on every node and on both sockets of a node, each rank pinned to its core. With 128 ranks per
+node that is 64 per socket.
+\begin{itemize}
+\item Open~MPI: \lstinline[breaklines=true]|--map-by ppr:64:package --bind-to core --report-bindings|
+\item Intel~MPI: \lstinline[breaklines=true]|I_MPI_PIN_PROCESSOR_LIST=0-63,96-159| (a plain \texttt{compact} pin would fill
+  socket~0 with 96 ranks first and leave socket~1 with 32).
+\end{itemize}
+
+\paragraph{Why 128 and not 192 ranks per node.}
+The code needs a grid size that is a power of two. With \texttt{-numCells} $=768$, 960 or 1152 it
+segfaulted at every rank count tried (96, 128, 192), and 192$^3$ and 576$^3$ returned a NaN check sum;
+384$^3$ and 1024$^3$ were correct. So the production runs use $1024^3$ cells, 10 steps, and 128 ranks
+per node (256 on two nodes, decompositions $8{\times}4{\times}4$ and $8{\times}8{\times}4$). Memory is not
+the issue ($1024^3$ needs about 17~GB). The remaining 64 cores per node are idle.
+
+\section{Build}
+\texttt{pbs/build.pbs} configures and builds inside each image (\texttt{cmake} + \texttt{make upwindMpiCxx},
+\texttt{-O3 -march=znver4}):
+\begin{lstlisting}
+qsub -v TOOL=gcc    pbs/build.pbs     # -> build-gcc/upwind/cxx/upwindMpiCxx
+qsub -v TOOL=oneapi pbs/build.pbs     # -> build-oneapi/upwind/cxx/upwindMpiCxx
+\end{lstlisting}
+\lstinputlisting{../pbs/build.pbs}
+
+\section{Running an Apptainer MPI code over several nodes}\label{sec:launch}
+The recipe, in the order the problems showed up:
+\begin{enumerate}
+\item \textbf{Request whole nodes and the right process count.}
+  \texttt{select=N:ncpus=384:mpiprocs=P} with \texttt{place=scatter:excl}.
+  PBS then writes each host \texttt{P} times in \lstinline[breaklines=true]|$PBS_NODEFILE|.
+\item \textbf{Run \texttt{mpirun}/\texttt{mpiexec} inside the container on the first node}, with
+  \lstinline[breaklines=true]|apptainer exec --cleanenv -B <project dir> -B /opt/pbs -B /var/spool/pbs/aux ...|.
+  The PBS variables \texttt{pbsdsh} needs (\texttt{PBS\_JOBID, PBS\_JOBCOOKIE, PBS\_NODENUM,
+  PBS\_TASKNUM, PBS\_MOMPORT, PBS\_ENVIRONMENT, PBS\_NODEFILE}) are passed with \texttt{--env}.
+\item \textbf{Replace ssh by \texttt{pbsdsh}.} A small launcher script is given to the MPI
+  launcher as its remote shell: Open~MPI \lstinline[breaklines=true]|--prtemca plm_ssh_agent <script>|, Intel~MPI
+  \lstinline[breaklines=true]|-bootstrap ssh -bootstrap-exec <script>|. It receives \texttt{[options] host command...} and runs
+  \lstinline[breaklines=true]|pbsdsh -n <index> -- apptainer exec <image> bash -c "command..."| so that the MPI daemon
+  also starts inside the container on the target node.
+  Two traps:
+  \begin{itemize}
+  \item \texttt{pbsdsh -n} takes a 0-based \emph{line number of \texttt{PBS\_NODEFILE}}, not a host number.
+    With \texttt{mpiprocs=P} the second host starts at line $P$. Using ``1'' silently starts the
+    daemon on the first node again; all ranks then run on one node, oversubscribed. (This happened
+    in my first attempts: the ``2-node'' jobs only ran on one node and appeared to hang. Always print the
+    host of every rank, e.g.\ with a small hello-world, before trusting a multi-node run.)
+  \item Intel~MPI notices it runs in a container and prefixes remote commands with
+    \texttt{singularity exec <image>}, which does not exist inside the image. The launcher drops
+    those three words (alternatively run with \texttt{env -u SINGULARITY\_CONTAINER -u APPTAINER\_CONTAINER}).
+  \end{itemize}
+\item \textbf{Use InfiniBand.} The images carry UCX (Open~MPI: \lstinline[breaklines=true]|--mca pml ucx|) and libfabric. The
+  device nodes in \texttt{/dev/infiniband} are visible in the container by default. Intel~MPI's
+  default \texttt{mlx} provider (UCX UD) crashed intermittently at 256 ranks
+  (``UD endpoint \ldots unhandled timeout''), so the oneAPI job forces \lstinline[breaklines=true]|FI_PROVIDER=verbs|, which
+  was stable in 5 of 5 repeats. Check the provider in the \lstinline[breaklines=true]|I_MPI_DEBUG=5| output.
+\item \textbf{Test small first.} Order of checks that would have found the problems immediately:
+  hello-world with allreduce on 2 nodes ($\le$8 ranks, \texttt{mpitest/mpitest.c}), then the application on a
+  tiny grid, then full size.
+\end{enumerate}
+
+\subsection{Job scripts}
+One shared body does the work; each job is a short header. Run with
+\lstinline[breaklines=true]+qsub pbs/run_<gcc|oneapi>_<1|2>node.pbs+; override size with
+\lstinline[breaklines=true]|qsub -v NUMCELLS=...,NSTEPS=...,REPEAT=...|.
+\lstinputlisting{../pbs/run_gcc_2node.pbs}
+\lstinputlisting[caption={\texttt{pbs/run\_common.sh}, sourced by the four job scripts},label=lst:common]{../pbs/run_common.sh}
+The other three headers differ only in \texttt{TOOL}, \texttt{NODES} and the job name:
+\texttt{run\_gcc\_1node.pbs}, \texttt{run\_oneapi\_1node.pbs}, \texttt{run\_oneapi\_2node.pbs}.
+The 2-node, 8-rank smoke test and the debugging jobs are also kept in \texttt{pbs/}
+(\texttt{debug\_mpitest.pbs}, \texttt{debug\_size*.pbs}, \texttt{debug\_2node\_gcc.pbs}, \texttt{ibprobe.pbs}).
+
+\section{Results}
+$1024^3$ cells, 10 time steps, 5 repeats per configuration, slowest-rank wall time of the time loop
+(``max'' of the \texttt{times min/max/avg} line), seconds.
+\begin{table}[h]\centering
+\caption{\texttt{upwindMpiCxx}, strong scaling from 1 to 2 nodes (128 ranks per node).}\label{tab:res}
+\begin{tabular}{llrrrr}\toprule
+Toolchain & Nodes (ranks) & min & median & max & speed-up (min / median)\\\midrule
+GCC + Open MPI     & 1 (128) & 16.88 & 17.69 & 27.29 & \\
+                   & 2 (256) &  9.32 &  9.70 & 20.85 & 1.81 / 1.82\\
+oneAPI + Intel MPI & 1 (128) & 17.54 & 18.36 & 37.55 & \\
+                   & 2 (256) &  8.78 &  8.93 & 13.93 & 2.00 / 2.06\\\bottomrule
+\end{tabular}\end{table}
+Every run gave check sum 1. The two toolchains are within about 5\% of each other. The medians scale
+by 1.8--2.1 from one to two nodes. Individual repeats are noisy (the slowest is up to 2$\times$ the
+fastest, on both toolchains and on exclusive nodes), so use min/median rather than a single run. I did
+not find the cause of this spread; the first repeat of a job is often the slowest.
+
+\paragraph{Not done.} Ranks are balanced across sockets but not across the 12 L3 cache domains
+(CCDs) of each socket: with 64 ranks per socket, cores 0--63 are used, i.e.\ 8 of 12 CCDs. Spreading ranks
+over all CCDs might help this memory-bound code; I did not test it.
+
+\end{document}

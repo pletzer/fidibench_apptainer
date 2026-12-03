@@ -1,0 +1,14 @@
+#!/bin/bash
+#PBS -N fidi-ib
+#PBS -P reannz40001
+#PBS -l select=1:ncpus=8:mem=8gb
+#PBS -l walltime=00:05:00
+#PBS -k oe
+cd "$PBS_O_WORKDIR"; exec > logs/ibprobe.log 2>&1
+for t in gcc oneapi; do
+ echo "=== $t"; S=/home/pletzeralex/reannz40001/pletzeralex/ASP/sifs/$t/bisicles-deps.sif
+ echo "host:"; ls -l /dev/infiniband | head -20
+ echo "container default:"; apptainer exec --cleanenv $S ls -l /dev/infiniband 2>&1 | head
+ echo "container --bind /dev/infiniband:"; apptainer exec --cleanenv -B /dev/infiniband $S ls /dev/infiniband 2>&1 | head
+ apptainer exec --cleanenv -B /dev/infiniband $S bash -c 'ucx_info -d 2>/dev/null | grep -E "Transport|Device" | head -12; which ibv_devinfo && ibv_devinfo | head -5' 2>&1
+done

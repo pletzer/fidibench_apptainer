@@ -1,0 +1,18 @@
+#!/bin/bash
+#PBS -N fidi-dbg
+#PBS -P reannz40001
+#PBS -l select=2:ncpus=384:mpiprocs=8:mem=100gb
+#PBS -l place=scatter:excl
+#PBS -l walltime=00:20:00
+#PBS -k oe
+# Try Open MPI inter-node transports on a tiny problem, 60 s timeout each.
+cd "$PBS_O_WORKDIR"
+export TOOL=gcc NODES=2 PPN=8 NUMCELLS=64 NSTEPS=3 REPEAT=1 RUN_TIMEOUT=60
+i=0
+for v in "--mca pml ob1 --mca btl self,sm,tcp --mca btl_tcp_if_include ib-bond1" \
+         "--mca pml ob1 --mca btl self,sm,tcp --mca btl_tcp_if_include int-bond0" \
+         "--mca pml ucx -x UCX_NET_DEVICES=mlx5_0:1 -x UCX_LOG_LEVEL=info" \
+         "--mca pml ob1 --mca btl self,sm,ofi"; do
+  i=$((i+1)); export OMPI_MCA_ARGS="$v" VSUF=_v$i; echo "######## variant $i: $v"
+  ( source "$PBS_O_WORKDIR/pbs/run_common.sh" ) 2>&1 | grep -E "variant|exit=|times min|Check sum|rror|rte|not "
+done

@@ -1,0 +1,10 @@
+#!/bin/bash
+#PBS -N fidi-oneapi-2n
+#PBS -P reannz40001
+#PBS -l select=2:ncpus=384:mpiprocs=128:mem=400gb
+#PBS -l place=scatter:excl
+#PBS -l walltime=00:20:00
+#PBS -k oe
+# upwindMpiCxx, oneapi toolchain, 2 node(s) x 128 ranks (1 per physical core, 64 per socket). See run_common.sh.
+export TOOL=oneapi NODES=2
+source "${PBS_O_WORKDIR}/pbs/run_common.sh"

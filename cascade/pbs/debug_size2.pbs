@@ -1,0 +1,16 @@
+#!/bin/bash
+#PBS -N fidi-size2
+#PBS -P reannz40001
+#PBS -l select=1:ncpus=384:mpiprocs=192:mem=400gb
+#PBS -l place=scatter:excl
+#PBS -l walltime=00:20:00
+#PBS -k oe
+# rank count x grid size matrix (gcc, 1 node): which combinations are correct?
+cd "$PBS_O_WORKDIR"
+for cfg in "128 768" "128 1024" "64 1024" "192 768" "192 1152" "96 1152" "256 1024"; do
+  set -- $cfg; p=$1; n=$2
+  export TOOL=gcc NODES=1 PPN=$p NUMCELLS=$n NSTEPS=2 REPEAT=1 RUN_TIMEOUT=200 VSUF=_p${p}_n$n
+  ( source "$PBS_O_WORKDIR/pbs/run_common.sh" ) >/dev/null 2>&1
+  d=runs/gcc_1node-${PBS_JOBID%%.*}_p${p}_n$n
+  echo "ranks=$p numCells=$n: $(grep -E 'Domain decomp' $d/rep1.out) $(grep -E 'times min|Check sum' $d/rep1.out | tr '\n' ' ') segv=$(grep -c 'Caught signal' $d/rep1.err)"
+done

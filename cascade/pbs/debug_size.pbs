@@ -1,0 +1,14 @@
+#!/bin/bash
+#PBS -N fidi-size
+#PBS -P reannz40001
+#PBS -l select=1:ncpus=384:mpiprocs=192:mem=400gb
+#PBS -l place=scatter:excl
+#PBS -l walltime=00:20:00
+#PBS -k oe
+# Find the problem size at which upwindMpiCxx starts to crash (192 ranks, 1 node, gcc).
+cd "$PBS_O_WORKDIR"
+for n in 192 384 576 768 960; do
+  export TOOL=gcc NODES=1 PPN=192 NUMCELLS=$n NSTEPS=2 REPEAT=1 RUN_TIMEOUT=200 VSUF=_n$n
+  ( source "$PBS_O_WORKDIR/pbs/run_common.sh" ) >/dev/null 2>&1
+  echo "numCells=$n: $(grep -E 'times min|Check sum' runs/gcc_1node-${PBS_JOBID%%.*}_n$n/rep1.out | tr '\n' ' ') segv=$(grep -c 'Caught signal' runs/gcc_1node-${PBS_JOBID%%.*}_n$n/rep1.err)"
+done

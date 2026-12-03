@@ -1,0 +1,14 @@
+#!/bin/bash
+#PBS -N fidi-mpit
+#PBS -P reannz40001
+#PBS -l select=2:ncpus=384:mpiprocs=4:mem=100gb
+#PBS -l place=scatter:excl
+#PBS -l walltime=00:10:00
+#PBS -k oe
+# 2-node smoke test with a trivial MPI program (hello + allreduce + ring), for both toolchains.
+cd "$PBS_O_WORKDIR"
+for t in gcc oneapi; do
+  export TOOL=$t NODES=2 PPN=4 REPEAT=1 RUN_TIMEOUT=60 VSUF=_mpitest EXE=$PBS_O_WORKDIR/mpitest/mpitest_$t ARGS=""
+  ( source "$PBS_O_WORKDIR/pbs/run_common.sh" ) >/dev/null 2>&1
+  echo "#### $t"; grep -v "bound to" runs/${t}_2node-${PBS_JOBID%%.*}_mpitest/rep1.out | head -20; grep -iE "error|abort|fail" runs/${t}_2node-${PBS_JOBID%%.*}_mpitest/rep1.err | head -5
+done
