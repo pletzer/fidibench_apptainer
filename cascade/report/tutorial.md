@@ -81,15 +81,28 @@ The image's MPI selects transports at run time from what it can see, so the imag
 ## A2. Prerequisites and conventions
 
 * An account and project on your cluster, and the two `.sif` images.
-* The code: `fidibench/` checked out in your working directory.
-* The scripts from this repository's `cascade/` directory and `mpitest/mpitest.c`.
+* The code: FIDIBench, cloned as described below.
+* The scripts from this repository's `cascade/` directory: `pbs/` and `mpitest/`.
 
-Throughout, `$TOP` is the directory you submit jobs from (it contains `pbs/`, `fidibench/`, `mpitest/`).
+Throughout, `$TOP` is the directory you submit jobs from. It contains `pbs/`, `mpitest/` and the clone `fidibench/`. Set it up once:
 
 ```bash
-cd $TOP
+export TOP=/path/to/your/working/directory     # choose any directory you own
+mkdir -p $TOP && cd $TOP
+git clone https://github.com/pletzer/fidibench.git
+cp -r /path/to/fidibench_apptainer/cascade/pbs /path/to/fidibench_apptainer/cascade/mpitest .   # this repository's scripts
 mkdir -p logs runs
 ```
+
+Then name the toolchain and its image. `TOOL` is `gcc` (Open MPI) or `oneapi` (Intel MPI); the rest of the tutorial uses these three variables:
+
+```bash
+export TOOL=gcc                                         # or: oneapi
+export SIF=/path/to/sifs/$TOOL/bisicles-deps.sif       # the image for that toolchain
+export SRC=$TOP/fidibench BLD=$TOP/build-$TOOL          # source tree and one build directory per toolchain
+```
+
+(`pbs/build.pbs` and `pbs/run_common.sh` set `SIF`, `SRC` and `BLD` themselves; the `SIF=` line near the top of each must be edited to point at your images.)
 
 Two Apptainer habits appear in every command:
 
@@ -101,6 +114,7 @@ Two Apptainer habits appear in every command:
 Compile *inside* the image so the code is linked against that image's MPI. The core of the build is the same on every cluster:
 
 ```bash
+mkdir -p "$BLD"
 apptainer exec --cleanenv -B "$TOP" "$SIF" bash -c "
   cd $BLD
   cmake $SRC -DCMAKE_BUILD_TYPE=Release -DOPT_FLAGS='<your optimisation flags>'
@@ -111,6 +125,8 @@ apptainer exec --cleanenv -B "$TOP" "$SIF" bash -c "
 * `apptainer exec IMAGE COMMAND` runs `COMMAND` inside the image.
 * Use one build directory per toolchain (`build-gcc`, `build-oneapi`); a binary built with one MPI must be run with that MPI.
 * Choose `<your optimisation flags>` for the CPU of your machine (Part C gives Cascade's).
+* `SRC`, `BLD` and `SIF` are the variables set in A2. Because they are expanded by your shell *before* `apptainer` starts, they must be exported (or set) in the shell that runs this command, and the directories must be under a path you bound with `-B`.
+* **No MPI compiler needs to be given to cmake.** Both images preset the compilers through the environment (`CXX=g++`/`CC=gcc` in the GCC image, `CXX=icpx`/`CC=icx` in the oneAPI image), and FIDIBench's `find_package(MPI)` then finds the MPI compiler wrapper on the image's `PATH`. On Cascade this gave `/opt/bisicles/openmpi/bin/mpicxx` in the GCC image and `/opt/intel/oneapi/mpi/2021.19/bin/mpiicpc` in the oneAPI image. Check what your build picked with `grep -E "^(CMAKE_CXX_COMPILER|MPI_CXX_COMPILER):" $BLD/CMakeCache.txt`. If your image doesn't preset the compilers, or has several MPIs installed, add `-DMPI_CXX_COMPILER=$(which mpicxx)` (inside the container) to pin it.
 
 Run this from a batch job or an interactive allocation, not on the login node. Success: the executable `upwind/cxx/upwindMpiCxx` exists in the build directory.
 
