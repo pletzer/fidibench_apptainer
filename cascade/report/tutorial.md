@@ -50,6 +50,34 @@ Normally `mpiexec` starts ranks on other nodes by **logging in with ssh**. With 
 
 So **something other than ssh must start the MPI daemon, inside the container, on every node.** How you do that depends on the scheduler (Part B for PBS).
 
+### Two ways to use MPI with a container, and which one this tutorial takes
+
+| | **Hybrid model** | **Contained model (this tutorial)** |
+|---|---|---|
+| Who launches | the *host's* `mpiexec`/`srun`, outside the container | `mpiexec` *inside* the container |
+| Which MPI libraries run | the image's MPI, which must be compatible with the host's launcher (same MPI family and version, or the host MPI bind-mounted in) | the image's MPI only |
+| Network and node-local drivers | those of the host MPI, tuned by the site | whatever the image carries; you must check them (below) |
+| Main advantage | usually the best-tuned transport; the scheduler starts every rank directly | the image is self-contained and independent of the host's MPI |
+| Main cost | image and host MPI must match; breaks when the site upgrades | you must make the image's MPI find and use the fast hardware |
+
+The tutorial uses the **contained model**, so the problem it solves is only *how to start the daemons on the other nodes*: the `pbsdsh` wrapper of Part B does that, and nothing more. It does **not** make the containerised MPI use the fast network. That has to be arranged separately, as follows.
+
+**This tutorial did not compare against the hybrid model.** The measurements in Part C show that both images scale 1.8–2.1× from one to two nodes and agree within about 5%, but that does not prove either is as fast as a site-tuned host MPI. If you need the last bit of performance, run your own comparison.
+
+### Making the containerised MPI use the fast transports
+
+The image's MPI selects transports at run time from what it can see, so the image must provide the right libraries and the host must expose the right devices.
+
+* **Across nodes (most important):**
+  * The InfiniBand device files in `/dev/infiniband` must be visible in the container (Apptainer exposes `/dev` entries by default here).
+  * The image needs UCX and/or libfabric built with the matching user-space InfiniBand drivers (`rdma-core`/`mlx5`, `verbs`). Without them the MPI quietly falls back to TCP over Ethernet, which runs but is far slower.
+  * Select the transport explicitly rather than trusting auto-detection: Open MPI `--mca pml ucx --mca btl ^openib,tcp` (this forbids the TCP fallback); Intel MPI `I_MPI_FABRICS=shm:ofi` plus `FI_PROVIDER=<provider>`.
+  * Then **verify it**: `I_MPI_DEBUG=5` names the libfabric provider; for Open MPI, a run that fails with the TCP excluded tells you UCX could not initialise (it won't silently go slow). A bandwidth or latency test between two nodes (for example the OSU micro-benchmarks) is the real check.
+* **Inside a node:**
+  * Both MPIs use shared memory between ranks on the same node (`shm` in Intel MPI, UCX or the shared-memory component in Open MPI). Because the container shares the host's kernel and `/dev/shm`, this normally works without extra steps.
+  * Single-copy mechanisms (CMA/XPMEM/knem) that speed up large messages may be restricted by container namespaces or by a kernel module the image cannot reach. If large intra-node messages are slow, investigate this.
+* **What was and was not checked on Cascade:** the inter-node transport was selected explicitly (UCX for Open MPI, libfabric `verbs` for Intel MPI) and for Intel MPI the provider was checked in the `I_MPI_DEBUG` output (the Open MPI run excludes TCP, but I did not record a separate confirmation that UCX used InfiniBand). Both toolchains scaled well. The intra-node single-copy mechanism was **not** examined, and no point-to-point bandwidth or latency test was run.
+
 ## A2. Prerequisites and conventions
 
 * An account and project on your cluster, and the two `.sif` images.
