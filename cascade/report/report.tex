@@ -12,7 +12,7 @@
 \section{Summary}
 FIDIBench's \texttt{upwind/cxx/upwindMpiCxx} was built with two Apptainer images,
 \texttt{sifs/gcc} (GCC, Open~MPI~5.0.11) and \texttt{sifs/oneapi} (icpx, Intel~MPI~2021.19), and
-run on one and two Cascade nodes under PBS Pro. Everything, including \texttt{mpirun}
+run on one and two Cascade nodes under PBS Pro. Everything, including \texttt{mpiexec}
 itself, runs \emph{inside} the container; the only things taken from the host are the PBS
 task-manager client (\texttt{pbsdsh}) and the InfiniBand device. All 20 production runs
 completed with the expected check sum of 1 (Table~\ref{tab:res}).
@@ -54,7 +54,7 @@ The recipe, in the order the problems showed up:
 \item \textbf{Request whole nodes and the right process count.}
   \texttt{select=N:ncpus=384:mpiprocs=P} with \texttt{place=scatter:excl}.
   PBS then writes each host \texttt{P} times in \lstinline[breaklines=true]|$PBS_NODEFILE|.
-\item \textbf{Run \texttt{mpirun}/\texttt{mpiexec} inside the container on the first node}, with
+\item \textbf{Run \texttt{mpiexec} inside the container on the first node}, with
   \lstinline[breaklines=true]|apptainer exec --cleanenv -B <project dir> -B /opt/pbs -B /var/spool/pbs/aux ...|.
   The PBS variables \texttt{pbsdsh} needs (\texttt{PBS\_JOBID, PBS\_JOBCOOKIE, PBS\_NODENUM,
   PBS\_TASKNUM, PBS\_MOMPORT, PBS\_ENVIRONMENT, PBS\_NODEFILE}) are passed with \texttt{--env}.

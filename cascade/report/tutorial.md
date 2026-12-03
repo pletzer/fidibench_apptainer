@@ -1,113 +1,112 @@
 # Tutorial: running an MPI code from Apptainer images over several nodes
 
-*Worked example: FIDIBench `upwindMpiCxx` on the Cascade cluster (PBS Pro), built twice — GCC + Open MPI and Intel oneAPI + Intel MPI. 3 December 2026.*
+*Worked example: FIDIBench `upwindMpiCxx`, built twice — GCC + Open MPI and Intel oneAPI + Intel MPI — and run on the Cascade cluster (PBS Pro). 3 December 2026.*
 
 This is the beginner's version of the [technical report](report.tex). It explains **why** each step is needed, then walks through it. By the end you will have run the same MPI program on two nodes with both MPI flavours and checked that it really used both nodes.
 
-**You should already know:** how to log in to a cluster, edit a file, and submit a job with `qsub`. You do *not* need to know MPI internals or Apptainer.
+**You should already know:** how to log in to a cluster, edit a file, and submit a batch job. You do *not* need to know MPI internals or Apptainer.
+
+## How this tutorial is organised
+
+The material is split by how widely it applies, so you know what to carry over to another machine.
+
+| Part | Applies to | Contents |
+|---|---|---|
+| **[A. All platforms](#part-a--all-platforms)** | any cluster, any scheduler | the concepts, building inside an image, the smoke test, MPI pinning options, reading results, debugging habits |
+| **[B. PBS Pro specific](#part-b--pbs-pro-specific)** | clusters running PBS (Cascade, and others) | the job header, the node list, replacing ssh with `pbsdsh`, the launch scripts |
+| **[C. Cascade specific](#part-c--cascade-specific)** | the Cascade machine only | hardware numbers, rank counts, the InfiniBand provider fix, local paths, measured results |
+
+Each part uses the same sequence of steps (build, placement, smoke test, launch, results, troubleshooting), so a step in Part B or C refers back to the step with the same name in Part A.
+
+On a **Slurm** site (e.g. Mahuika) Part A should carry over unchanged; Part B would be replaced by a Slurm equivalent, which has not been written or tested here; Part C would be replaced by that machine's own numbers.
 
 ---
 
-## 1. The ideas in five minutes
+# Part A — All platforms
 
-**MPI** runs one program as many copies ("ranks") that talk to each other. A launcher (`mpirun` or `mpiexec`) starts the copies, on one node or several.
+## A1. The ideas in five minutes
+
+**MPI** runs one program as many copies ("ranks") that talk to each other. A launcher (`mpiexec`, also called `mpirun`) starts the copies, on one node or several.
 
 **Apptainer** packages a program and all its libraries (compiler, MPI, …) into a single file, an *image* (`.sif`). Programs run "inside" the image see the image's software, not the host's. This makes builds reproducible: one image per toolchain.
 
+In this tutorial there are two images:
+
 | Image | Compiler | MPI | Launcher |
 |---|---|---|---|
-| `sifs/gcc/bisicles-deps.sif` | GCC | Open MPI 5.0.11 | `mpirun` |
+| `sifs/gcc/bisicles-deps.sif` | GCC | Open MPI 5.0.11 | `mpiexec` |
 | `sifs/oneapi/bisicles-deps.sif` | icpx (oneAPI) | Intel MPI 2021.19 | `mpiexec` |
 
-**PBS Pro** is the job scheduler. You ask for nodes; it gives you a job that runs on the first one, plus a list of all your nodes in the file `$PBS_NODEFILE`.
+Both images provide `mpiexec` (the launcher name given by the MPI standard), so the same command name is used throughout. In the Open MPI image `mpiexec` is simply a link to `mpirun`; in the Intel MPI image it is the Hydra launcher itself, and `mpirun` is only a wrapper script around it.
 
-### The problem
+**The scheduler** (PBS, Slurm, …) gives you a job that starts on the first of your nodes, together with a list of all your nodes.
 
-Normally `mpirun` starts ranks on other nodes by **logging in with ssh**. On Cascade, ssh between compute nodes is refused. And even if it worked, the new ssh session would land *outside* the container, with the wrong MPI.
+### The multi-node problem
 
-### The solution in one picture
+Normally `mpiexec` starts ranks on other nodes by **logging in with ssh**. With containers this breaks for two reasons:
 
-```
-PBS job starts on node 1
- └─ apptainer exec image.sif  ──►  mpirun runs INSIDE the container
-        │
-        └─ to start the daemon on node 2, mpirun calls our wrapper script instead of ssh
-               └─ wrapper:  pbsdsh -n <line> -- apptainer exec image.sif <daemon command>
-                                        │
-                                        └─ node 2 now runs the MPI daemon, also inside the container
-```
+1. Many clusters forbid ssh between compute nodes.
+2. Even where it works, the new ssh session lands *outside* the container, with the host's software instead of the image's MPI.
 
-`pbsdsh` is PBS's own "run this command on that node" tool. We replace ssh with it. That is the whole trick; the rest of this tutorial is the details.
+So **something other than ssh must start the MPI daemon, inside the container, on every node.** How you do that depends on the scheduler (Part B for PBS).
 
----
+## A2. Prerequisites and conventions
 
-## 2. Prerequisites
-
-* An account and project on Cascade (here the project is `reannz40001`; change `#PBS -P` to yours).
-* The two `.sif` images.
+* An account and project on your cluster, and the two `.sif` images.
 * The code: `fidibench/` checked out in your working directory.
-* The files from this repository's `cascade/` directory: `pbs/` (job scripts) and `mpitest/mpitest.c`.
+* The scripts from this repository's `cascade/` directory and `mpitest/mpitest.c`.
 
-Throughout, `$TOP` is the directory you submit jobs from (it contains `pbs/`, `fidibench/`, `mpitest/`). Update the `SIF=` line in `pbs/build.pbs` and `pbs/run_common.sh` to point at your images.
+Throughout, `$TOP` is the directory you submit jobs from (it contains `pbs/`, `fidibench/`, `mpitest/`).
 
 ```bash
 cd $TOP
 mkdir -p logs runs
 ```
 
-> **Why `--cleanenv` appears everywhere:** by default Apptainer copies your host environment variables into the container, which can confuse the container's MPI. `--cleanenv` starts the container with a clean slate; we then pass explicitly only what is needed.
+Two Apptainer habits appear in every command:
 
----
+* **`--cleanenv`** — by default Apptainer copies your host environment variables into the container, which can confuse the container's MPI. `--cleanenv` starts with a clean slate; you then pass explicitly only what is needed (with `--env NAME=value`).
+* **`-B <dir>` (bind mount)** — the container only sees directories you bind into it. *Anything the container must read or write must be bound.* A missing bind is the most common cause of "file not found" inside a container.
 
-## 3. Step 1 — Build the code inside each image
+## A3. Step 1 — Build the code inside each image
 
-You compile *inside* the image so the code is linked against the image's MPI. `pbs/build.pbs` does it:
-
-```bash
-qsub -v TOOL=gcc    pbs/build.pbs     # -> build-gcc/upwind/cxx/upwindMpiCxx
-qsub -v TOOL=oneapi pbs/build.pbs     # -> build-oneapi/upwind/cxx/upwindMpiCxx
-```
-
-The heart of the script:
+Compile *inside* the image so the code is linked against that image's MPI. The core of the build is the same on every cluster:
 
 ```bash
 apptainer exec --cleanenv -B "$TOP" "$SIF" bash -c "
   cd $BLD
-  cmake $SRC -DCMAKE_BUILD_TYPE=Release -DOPT_FLAGS='-O3 -march=znver4'
+  cmake $SRC -DCMAKE_BUILD_TYPE=Release -DOPT_FLAGS='<your optimisation flags>'
   make -j16 upwindMpiCxx
 "
 ```
 
 * `apptainer exec IMAGE COMMAND` runs `COMMAND` inside the image.
-* `-B "$TOP"` **bind-mounts** your project directory into the container. Without it the container cannot see your source or build directories. Rule of thumb: *anything the container must read or write must be bound.*
-* `-march=znver4` optimises for Cascade's AMD EPYC 9654 CPUs.
+* Use one build directory per toolchain (`build-gcc`, `build-oneapi`); a binary built with one MPI must be run with that MPI.
+* Choose `<your optimisation flags>` for the CPU of your machine (Part C gives Cascade's).
 
-Check with `qstat -u $USER`, then `cat logs/build-gcc.log`. You should see the executable listed at the end.
+Run this from a batch job or an interactive allocation, not on the login node. Success: the executable `upwind/cxx/upwindMpiCxx` exists in the build directory.
 
----
+## A4. Step 2 — Choose a placement
 
-## 4. Step 2 — Understand the machine
+Decide how ranks are spread over nodes, sockets and cores, and **pin** them so the operating system cannot move them. For a benchmark you want:
 
-Choose resource requests to match the hardware:
+* **Whole nodes**, so nobody else shares the memory bandwidth.
+* **One rank per physical core** (not per hardware thread).
+* **The same number of ranks on every node and on every socket.**
+* **Ranks pinned to cores**, and a printout that proves it.
 
-| Property | Cascade node |
-|---|---|
-| CPUs | 2 × AMD EPYC 9654, 96 cores each = 192 cores |
-| Hardware threads | 384 (SMT: core *i* and *i*+192 are siblings) |
-| NUMA | one per socket |
-| Network | one 200 Gb/s InfiniBand port (`mlx5_0`) |
+The MPI options that express this (the numbers are placeholders; Part C gives the values used on Cascade):
 
-For benchmarking we want:
+| Purpose | Open MPI (GCC image) | Intel MPI (oneAPI image) |
+|---|---|---|
+| Ranks per socket | `--map-by ppr:<N>:package` | `I_MPI_PIN_PROCESSOR_LIST=<core list>` |
+| Pin each rank to a core | `--bind-to core` | `I_MPI_PIN=1` |
+| Print the placement | `--report-bindings` | `I_MPI_DEBUG=5` |
+| Fast network | `--mca pml ucx --mca btl ^openib,tcp` | `I_MPI_FABRICS=shm:ofi` (+ a libfabric provider) |
 
-* **Whole nodes** (`place=scatter:excl`): nobody else shares memory bandwidth with us.
-* **One rank per physical core**, pinned so the OS cannot move it.
-* **Same number of ranks on every node and on both sockets.**
+Use `lscpu` or `numactl -H` on a compute node to find your core numbering, number of sockets, and where hardware-thread siblings sit.
 
-**One application quirk:** `upwindMpiCxx` needs a grid size that is a power of two. Other sizes (768, 960, 1152) crashed or gave NaN. So we use `-numCells 1024` and **128 ranks per node** (64 per socket); 192 would be the "full" count, but doesn't decompose nicely.
-
----
-
-## 5. Step 3 — Smoke-test: does MPI really span two nodes?
+## A5. Step 3 — Smoke-test: does MPI really span two nodes?
 
 **Do this before running the real application.** A broken multi-node setup often doesn't fail: it quietly runs everything on one node and looks "slow" or "hung". (This happened to us.)
 
@@ -118,35 +117,107 @@ apptainer exec --cleanenv -B $TOP sifs/gcc/bisicles-deps.sif    mpicc  mpitest/m
 apptainer exec --cleanenv -B $TOP sifs/oneapi/bisicles-deps.sif mpiicx mpitest/mpitest.c -o mpitest/mpitest_oneapi
 ```
 
-Run it on 2 nodes × 4 ranks:
-
-```bash
-qsub pbs/debug_mpitest.pbs
-```
-
-Read the output. **A correct result shows ranks on two different host names and a matching allreduce:**
+Run it on 2 nodes × 4 ranks (the scheduler-specific way is in Part B). **A correct result shows ranks on two different host names and a matching allreduce:**
 
 ```
-rank 0/8 on xd225v01
-rank 1/8 on xd225v01
+rank 0/8 on node01
+rank 1/8 on node01
 ...
-rank 4/8 on xd225v02        <-- a second host: good
+rank 4/8 on node02          <-- a second host: good
 ...
 allreduce=28 (expect 28) ring ok, recv=7
 ```
 
-If every rank shows the same host, the multi-node launch is wrong — go to the troubleshooting section.
+If every rank shows the same host, the multi-node launch is wrong — see A8.
+
+## A6. Step 4 — Launch the real run
+
+The launch has a fixed structure on any scheduler:
+
+1. The job script runs `apptainer exec … <image> bash -c "<launcher command>"` **on the first node**, so `mpiexec` itself is inside the container.
+2. The launcher is told to start its per-node daemons with a **scheduler-specific mechanism instead of ssh** (Part B for PBS).
+3. Placement and network options from A4 are added.
+4. The run is repeated several times (`REPEAT`, default 5), because timings are noisy.
+
+Two launcher-specific facts that hold everywhere:
+
+* **Open MPI 5** takes the ssh replacement as `--prtemca plm_ssh_agent <script>`, and `--prtemca plm_ssh_no_tree_spawn 1` makes the first node start every daemon directly.
+* **Intel MPI** takes it as `-bootstrap ssh -bootstrap-exec <script>`. Because Intel MPI notices it runs in a container, it prefixes remote commands with `singularity exec <image>`, which doesn't exist inside the image. Either strip those three words in your script, or run with `env -u SINGULARITY_CONTAINER -u APPTAINER_CONTAINER`.
+
+Also run with `ulimit -s unlimited` inside the container, as this code needs a large stack.
+
+## A7. Step 5 — Read the results
+
+What to check, **in this order**:
+
+1. The launcher's exit status is 0 for each repeat.
+2. `Check sum` is **1** (the application's built-in correctness test).
+3. The placement report shows ranks on *all* nodes and the expected pinning, and the network is the fast fabric (UCX for Open MPI; the provider named in `I_MPI_DEBUG` output for Intel MPI).
+4. Only then look at `times min/max/avg`; use the *max* (slowest rank) as the run time.
+
+Individual repeats are noisy (the slowest can be about 2× the fastest, even on exclusive nodes), so judge by min and median over several repeats, never by a single run.
+
+## A8. Step 6 — Troubleshooting (general)
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Job is slow or hangs; all ranks print the same host | the launcher started every daemon on the first node | inspect the ssh-replacement script and its log (see Part B) |
+| `singularity: command not found` (Intel MPI) | Intel MPI added a `singularity exec` prefix | strip it, or unset `SINGULARITY_CONTAINER` / `APPTAINER_CONTAINER` |
+| `ssh: connect … refused` / `Permission denied` | launcher isn't using your replacement | check `--prtemca plm_ssh_agent` (Open MPI) or `-bootstrap-exec` (Intel MPI) |
+| Cannot find the executable or input in the container | directory not bind-mounted | add `-B <dir>` |
+| Slow run, low bandwidth | fell back to TCP | confirm UCX / the libfabric provider in the logs |
+| Segfault or NaN check sum | application limits (e.g. grid size) | see the application notes; Part C lists what was found for `upwindMpiCxx` |
+
+**Debugging habit:** change one thing at a time, and test small first — hello-world on 2 nodes (≤ 8 ranks), then the application on a tiny grid, then full size. Each stage would have caught the problems above immediately.
+
+## A9. Adapting this to your own code
+
+1. Build your code inside the image whose MPI you will run with (A3).
+2. Decide placement and pinning for your machine (A4).
+3. Keep the three essentials: `mpiexec` **inside** the container, **a scheduler-aware replacement for ssh**, and the **fast network selected explicitly**.
+4. Always run a host-name hello-world before trusting a multi-node result (A5).
 
 ---
 
-## 6. Step 4 — The job script, piece by piece
+# Part B — PBS Pro specific
 
-You submit a tiny header file, which loads the shared body `run_common.sh`:
+Everything here depends on PBS Pro being the scheduler. On Slurm the equivalents would be `sbatch`/`#SBATCH`, `$SLURM_JOB_NODELIST`, and `srun` in place of `pbsdsh`; this has not been tried here.
+
+## B1. Concepts: node list and `pbsdsh`
+
+PBS runs your script on the first node and writes the list of your nodes to the file `$PBS_NODEFILE`. **Each host appears once per requested MPI process**, so with 128 ranks per node the file has 128 lines for node 1, then 128 for node 2.
+
+`pbsdsh` is PBS's own "run this command on that node" tool. We use it as the replacement for ssh:
+
+```
+PBS job starts on node 1
+ └─ apptainer exec image.sif  ──►  mpiexec runs INSIDE the container
+        │
+        └─ to start the daemon on node 2, mpiexec calls our wrapper script instead of ssh
+               └─ wrapper:  pbsdsh -n <line> -- apptainer exec image.sif <daemon command>
+                                        │
+                                        └─ node 2 now runs the MPI daemon, also inside the container
+```
+
+## B2. Step 1 — Building as a PBS job
+
+`pbs/build.pbs` wraps the build of A3 in a PBS job:
+
+```bash
+qsub -v TOOL=gcc    pbs/build.pbs     # -> build-gcc/upwind/cxx/upwindMpiCxx
+qsub -v TOOL=oneapi pbs/build.pbs     # -> build-oneapi/upwind/cxx/upwindMpiCxx
+```
+
+Monitor with `qstat -u $USER`, then read `logs/build-gcc.log`. Edit the `SIF=` line to point at your images and `#PBS -P` to your project.
+
+## B3. Step 2 — Requesting nodes and ranks
+
+Each job is a short header that loads a shared body, `run_common.sh`:
 
 ```bash
 #!/bin/bash
 #PBS -N fidi-gcc-2n
-#PBS -P reannz40001
+#PBS -P <your project>
 #PBS -l select=2:ncpus=384:mpiprocs=128:mem=400gb
 #PBS -l place=scatter:excl
 #PBS -l walltime=00:20:00
@@ -157,33 +228,43 @@ source "${PBS_O_WORKDIR}/pbs/run_common.sh"
 
 | Line | Meaning |
 |---|---|
-| `select=2:ncpus=384:mpiprocs=128` | 2 nodes, all 384 hardware threads each, 128 MPI ranks per node |
+| `select=2:ncpus=384:mpiprocs=128` | 2 nodes, all hardware threads of each, 128 MPI ranks per node (the numbers are Cascade's; see Part C) |
 | `place=scatter:excl` | different nodes, not shared with other jobs |
 | `export TOOL=gcc NODES=2` | tell the shared body which image and how many nodes |
 
-Here is what `run_common.sh` does, in order.
+## B4. Step 3 — Running the smoke test
 
-### 6.1 Build the host list
+```bash
+qsub pbs/debug_mpitest.pbs
+```
+
+It requests 2 nodes with 4 ranks each and runs both `mpitest` binaries from A5. Read the job's output file and check for two host names.
+
+## B5. Step 4 — The launch, piece by piece
+
+`run_common.sh` does the following, in order.
+
+### B5.1 Build the host list
 
 ```bash
 awk '!s[$1]++{print $1}' "$PBS_NODEFILE" | sed 's/\..*//' > "$W/hosts"
 ```
 
-`$PBS_NODEFILE` lists each host once **per MPI process** (128 lines for node 1, then 128 for node 2). This line keeps one line per host. Open MPI also gets a hostfile with `slots=128`.
+This keeps one line per host (the order matters, see the trap below). Open MPI also gets a hostfile with `slots=128`.
 
-### 6.2 Write the ssh replacement (the wrapper)
+### B5.2 Write the ssh replacement (the wrapper)
 
-The script generates `pbsdsh_exec.sh`. `mpirun` calls it as `wrapper [ssh options] HOST command…`. The wrapper finds HOST in the node file and runs the command there through `pbsdsh`, wrapped in `apptainer exec` so it is inside the container on that node:
+The script generates `pbsdsh_exec.sh`. `mpiexec` calls it as `wrapper [ssh options] HOST command…`. The wrapper finds HOST in the node file and runs the command there through `pbsdsh`, wrapped in `apptainer exec` so it runs inside the container on that node:
 
 ```bash
 exec /opt/pbs/bin/pbsdsh -n $((idx-1)) -- apptainer exec --cleanenv -B $TOP --pwd $W $SIF bash -c "$*"
 ```
 
-**Trap 1 — `pbsdsh -n` takes a *line number of `$PBS_NODEFILE`*, not a node number.** With 128 ranks per node, the second host starts at line 129 (`-n 128`), not line 1. Using `-n 1` silently starts the second daemon on the *first* node again. The wrapper therefore searches for the first line matching the host name.
+**Trap — `pbsdsh -n` takes a *line number of `$PBS_NODEFILE`*, not a node number.** With 128 ranks per node, the second host starts at line 129 (`-n 128`), not line 1. Using `-n 1` silently starts the second daemon on the *first* node again, and all ranks then run on one node, oversubscribed. The wrapper therefore searches for the first line matching the host name. (This is what made our first "2-node" jobs hang.)
 
-**Trap 2 — Intel MPI prefixes remote commands with `singularity exec <image>`** when it notices it's in a container. That program doesn't exist inside the image, so the wrapper drops those three words.
+The wrapper also strips Intel MPI's `singularity exec <image>` prefix (A6).
 
-### 6.3 Give the container what `pbsdsh` needs
+### B5.3 Give the container what `pbsdsh` needs
 
 `pbsdsh` talks to the PBS daemon on the node. Inside the container it needs:
 
@@ -191,57 +272,22 @@ exec /opt/pbs/bin/pbsdsh -n $((idx-1)) -- apptainer exec --cleanenv -B $TOP --pw
 * the authentication area: `-B /var/spool/pbs/aux`
 * PBS variables: `PBS_JOBID PBS_JOBCOOKIE PBS_NODENUM PBS_TASKNUM PBS_MOMPORT PBS_ENVIRONMENT PBS_NODEFILE`
 
-Since `--cleanenv` removed the environment, they are passed back with `--env NAME=value`.
+Since `--cleanenv` removed the environment, pass them back with `--env NAME=value`. (The paths `/opt/pbs` and `/var/spool/pbs/aux` are site-specific; check yours.)
 
-### 6.4 The launch commands
-
-**GCC / Open MPI:**
-
-```bash
-mpirun --hostfile hostfile.ompi -n 256 \
-  --map-by ppr:64:package --bind-to core --report-bindings \
-  --prtemca plm_ssh_agent pbsdsh_exec.sh --prtemca plm_ssh_no_tree_spawn 1 \
-  --mca pml ucx --mca btl ^openib,tcp  upwindMpiCxx -numCells 1024 -numSteps 10
-```
-
-| Option | Why |
-|---|---|
-| `--map-by ppr:64:package` | 64 ranks per socket, on every node |
-| `--bind-to core` | pin each rank to a core |
-| `--report-bindings` | prints where each rank landed (read it!) |
-| `--prtemca plm_ssh_agent …` | **use our wrapper instead of ssh** |
-| `--mca pml ucx` | use InfiniBand through UCX |
-| `--mca btl ^openib,tcp` | don't fall back to slow TCP or old openib |
-
-**oneAPI / Intel MPI:**
-
-```bash
-export FI_PROVIDER=verbs I_MPI_PIN=1 I_MPI_PIN_PROCESSOR_LIST=0-63,96-159 \
-       I_MPI_DEBUG=5 I_MPI_FABRICS=shm:ofi
-mpiexec -hostfile hostfile.impi -n 256 -ppn 128 \
-  -bootstrap ssh -bootstrap-exec pbsdsh_exec.sh  upwindMpiCxx -numCells 1024 -numSteps 10
-```
-
-| Option | Why |
-|---|---|
-| `-bootstrap ssh -bootstrap-exec WRAPPER` | **use our wrapper instead of ssh** |
-| `I_MPI_PIN_PROCESSOR_LIST=0-63,96-159` | cores 0–63 on socket 0, 96–159 on socket 1. (Plain `compact` would put 96 ranks on socket 0 and only 32 on socket 1.) |
-| `I_MPI_FABRICS=shm:ofi` | shared memory within a node, InfiniBand (libfabric) between nodes |
-| `FI_PROVIDER=verbs` | the default `mlx` provider crashed intermittently at 256 ranks (“UD endpoint … unhandled timeout”); `verbs` was stable in 5 of 5 repeats |
-| `I_MPI_DEBUG=5` | print the chosen provider and pinning |
-
-### 6.5 Run it inside the container
+### B5.4 Run the launcher inside the container
 
 ```bash
 apptainer exec --cleanenv -B $TOP -B /opt/pbs -B /var/spool/pbs/aux \
    --pwd $W  --env PBS_JOBID=... (etc.)  $SIF  bash -c "ulimit -s unlimited; $LAUNCH"
 ```
 
-So `mpirun`/`mpiexec` itself is in the container on node 1; the wrapper puts daemons in containers on the other nodes. The script repeats the run `REPEAT` times (default 5) and prints the timing lines.
+where `$LAUNCH` is the `mpiexec` command of Part C, with the wrapper given as the ssh replacement:
 
----
+| | Open MPI | Intel MPI |
+|---|---|---|
+| Replace ssh | `--prtemca plm_ssh_agent pbsdsh_exec.sh --prtemca plm_ssh_no_tree_spawn 1` | `-bootstrap ssh -bootstrap-exec pbsdsh_exec.sh` |
 
-## 7. Step 5 — Submit and read the results
+## B6. Step 5 — Submitting and finding the output
 
 ```bash
 qsub pbs/run_gcc_1node.pbs
@@ -256,22 +302,101 @@ Override the problem size without editing files:
 qsub -v NUMCELLS=384,NSTEPS=5,REPEAT=1 pbs/run_gcc_2node.pbs
 ```
 
-Outputs:
-
 | Where | What |
 |---|---|
 | `logs/run-<tool>_<N>node-<jobid>.log` | summary: exit code, timing and check-sum lines |
 | `runs/<tool>_<N>node-<jobid>/rep<k>.out` / `.err` | full stdout / stderr of repeat *k* |
 | `runs/…/wrapper.log`, `pbsdsh.log` | what the launcher asked of the wrapper — **start here if a multi-node job hangs** |
 
-**What to check, in this order:**
+Then apply the checklist of A7.
 
-1. `exit=0` for each repeat.
-2. `Check sum` is **1** (the application's built-in correctness test).
-3. In `rep1.err`, the binding report shows ranks on *both* nodes, and the fabric is InfiniBand (UCX for Open MPI; `verbs` in the `I_MPI_DEBUG` output for Intel MPI).
-4. Only then look at `times min/max/avg`; use the *max* (slowest rank) as the run time.
+## B7. Step 6 — Troubleshooting (PBS)
 
-Our results (1024³ cells, 10 steps, 5 repeats, seconds):
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| "2-node" job is slow or hangs; all ranks print the same host | wrapper started the second daemon on node 1 (`pbsdsh -n` index wrong) | check `wrapper.log` / `pbsdsh.log`; make sure `-n` is a *line number* in `$PBS_NODEFILE` |
+| `pbsdsh` fails inside the container | missing bind mount or PBS variable | add `-B /opt/pbs -B /var/spool/pbs/aux` and the `--env PBS_…` variables |
+
+## B8. Adapting to your own code (PBS)
+
+Copy `pbs/run_gcc_2node.pbs`; change the `#PBS` header and `NODES`. In `run_common.sh` change `SIF`, `EXE`, `ARGS` and the `PPN` / placement options to suit your code and machine.
+
+## B9. Cheat sheet
+
+```bash
+qsub -v TOOL=gcc pbs/build.pbs ; qsub -v TOOL=oneapi pbs/build.pbs   # build
+qsub pbs/debug_mpitest.pbs                                            # smoke test
+qsub pbs/run_{gcc,oneapi}_{1,2}node.pbs                               # production runs
+qstat -u $USER ;  tail -f logs/run-gcc_2node-<jobid>.log              # monitor
+```
+
+---
+
+# Part C — Cascade specific
+
+Everything here is a number or a fix found on the Cascade cluster. Expect to replace it on another machine.
+
+## C1. The machine
+
+| Property | Cascade node (`xd225v*`) |
+|---|---|
+| CPUs | 2 × AMD EPYC 9654, 96 cores each = 192 cores |
+| Hardware threads | 384 (SMT: core *i* and *i*+192 are siblings) |
+| NUMA | one per socket |
+| Network | one 200 Gb/s NDR InfiniBand port (`mlx5_0`) |
+| ssh between compute nodes | refused (hence Part B's `pbsdsh` wrapper) |
+
+Other local settings: project code `reannz40001` (`#PBS -P`), image location `…/ASP/sifs/<tool>/bisicles-deps.sif` (the `SIF=` line in `build.pbs` and `run_common.sh`), and the PBS paths `/opt/pbs` and `/var/spool/pbs/aux`.
+
+## C2. Step 1 — Build flags
+
+Use `-O3 -march=znver4` for the EPYC 9654 (Zen 4): `-DOPT_FLAGS='-O3 -march=znver4'` in A3.
+
+## C3. Step 2 — Placement and rank count
+
+* Whole nodes: `select=N:ncpus=384:mpiprocs=128:mem=400gb`, `place=scatter:excl`.
+* **128 ranks per node**, 64 per socket, one per physical core; the 64 remaining cores per node are idle.
+* **Why 128 and not 192:** `upwindMpiCxx` needs a grid size that is a power of two. With `-numCells` 768, 960 or 1152 it segfaulted at every rank count tried (96, 128, 192), and 192³ and 576³ returned a NaN check sum; 384³ and 1024³ were correct. So the production runs use **1024³ cells, 10 steps**, and 128 ranks per node (256 on two nodes; decompositions 8×4×4 and 8×8×4). Memory is not the issue (1024³ needs about 17 GB).
+
+The A4 options with Cascade's values:
+
+| Purpose | Open MPI (GCC image) | Intel MPI (oneAPI image) |
+|---|---|---|
+| Ranks per socket | `--map-by ppr:64:package` | `I_MPI_PIN_PROCESSOR_LIST=0-63,96-159` |
+| Pin | `--bind-to core` | `I_MPI_PIN=1` |
+| Report | `--report-bindings` | `I_MPI_DEBUG=5` |
+
+Cores 0–95 are socket 0 and 96–191 are socket 1. A plain `compact` pin in Intel MPI would put 96 ranks on socket 0 first and only 32 on socket 1, hence the explicit core list.
+
+## C4. Step 3 — Smoke-test output
+
+Expect host names like `xd225v01` and `xd225v02` in the `mpitest` output (A5).
+
+## C5. Step 4 — The two launch commands
+
+**GCC / Open MPI:**
+
+```bash
+mpiexec --hostfile hostfile.ompi -n 256 \
+  --map-by ppr:64:package --bind-to core --report-bindings \
+  --prtemca plm_ssh_agent pbsdsh_exec.sh --prtemca plm_ssh_no_tree_spawn 1 \
+  --mca pml ucx --mca btl ^openib,tcp  upwindMpiCxx -numCells 1024 -numSteps 10
+```
+
+**oneAPI / Intel MPI:**
+
+```bash
+export FI_PROVIDER=verbs I_MPI_PIN=1 I_MPI_PIN_PROCESSOR_LIST=0-63,96-159 \
+       I_MPI_DEBUG=5 I_MPI_FABRICS=shm:ofi
+mpiexec -hostfile hostfile.impi -n 256 -ppn 128 \
+  -bootstrap ssh -bootstrap-exec pbsdsh_exec.sh  upwindMpiCxx -numCells 1024 -numSteps 10
+```
+
+**The InfiniBand provider fix:** Intel MPI's default `mlx` provider (UCX UD) crashed intermittently at 256 ranks (“UD endpoint … unhandled timeout”). Forcing `FI_PROVIDER=verbs` was stable in 5 of 5 repeats. Confirm the provider in the `I_MPI_DEBUG=5` output. On another cluster `mlx` may be fine, or may need a different choice.
+
+## C6. Step 5 — Measured results
+
+1024³ cells, 10 time steps, 5 repeats per configuration, slowest-rank wall time of the time loop, seconds:
 
 | Toolchain | Nodes (ranks) | min | median | max |
 |---|---|---|---|---|
@@ -280,52 +405,13 @@ Our results (1024³ cells, 10 steps, 5 repeats, seconds):
 | oneAPI + Intel MPI | 1 (128) | 17.54 | 18.36 | 37.55 |
 | | 2 (256) | 8.78 | 8.93 | 13.93 |
 
-Going from one to two nodes speeds the code up by about 1.8–2.1×, and both toolchains are within ~5% of each other. Single runs are noisy (the slowest repeat can be 2× the fastest), so judge by min/median, never by one run.
+Every run gave check sum 1. Going from one to two nodes speeds the code up by about 1.8–2.1× (min / median speed-ups: 1.81 / 1.82 for GCC, 2.00 / 2.06 for oneAPI), and both toolchains are within about 5% of each other. The cause of the repeat-to-repeat spread was not found; the first repeat of a job is often the slowest.
 
----
+*Not tried:* ranks are balanced across sockets but not across the 12 L3 cache domains (CCDs) of each socket; with 64 ranks per socket only 8 of 12 CCDs are used. Spreading ranks over all CCDs might help this memory-bound code.
 
-## 8. Troubleshooting
+## C7. Step 6 — Troubleshooting (Cascade)
 
-| Symptom | Likely cause | Fix |
+| Symptom | Cause | Fix |
 |---|---|---|
-| "2-node" job is slow or hangs; all ranks print the same host | wrapper started the second daemon on node 1 (`pbsdsh -n` index wrong) | check `wrapper.log` / `pbsdsh.log`; make sure `-n` is a *line number* in `$PBS_NODEFILE` |
-| `singularity: command not found` (Intel MPI) | Intel MPI added `singularity exec` prefix | drop those words in the wrapper (done) or run with `env -u SINGULARITY_CONTAINER -u APPTAINER_CONTAINER` |
-| `pbsdsh` fails inside the container | missing bind mount or PBS variable | add `-B /opt/pbs -B /var/spool/pbs/aux` and the `--env PBS_…` variables |
-| `ssh: connect … refused` / `Permission denied` | launcher not using the wrapper | check `--prtemca plm_ssh_agent` (Open MPI) or `-bootstrap-exec` (Intel MPI) |
-| Intel MPI crashes with “UD endpoint … unhandled timeout” | default `mlx` provider | `FI_PROVIDER=verbs` |
-| Segfault or NaN check sum with `-numCells 768` etc. | application needs power-of-two grids | use a power of two; 384 and 1024 were verified correct, 1024 is what we ran |
-| Cannot find the executable / input in the container | directory not bind-mounted | add `-B <dir>` |
-| Slow run, low bandwidth | fell back to TCP | confirm UCX / `verbs` in the logs |
-
-**Debugging habit:** change one thing at a time, and test small first — hello-world on 2 nodes (≤ 8 ranks), then the application on a tiny grid, then full size. Each stage would have caught the problems above immediately.
-
----
-
-## 9. Adapting this to your own code
-
-1. Build your code inside the image whose MPI you will run with.
-2. Copy `pbs/run_gcc_2node.pbs`; change the `#PBS` header and `NODES`.
-3. In `run_common.sh`, change `SIF`, `EXE`, `ARGS`, and the `PPN` / placement options to suit your code and machine.
-4. Keep the three essentials: `mpirun` **inside** the container, **`pbsdsh` wrapper instead of ssh**, **InfiniBand** selected explicitly.
-5. Always run a host-name hello-world before trusting a multi-node result.
-
-## 10. Cheat sheet
-
-```bash
-# build
-qsub -v TOOL=gcc pbs/build.pbs ; qsub -v TOOL=oneapi pbs/build.pbs
-# smoke test (2 nodes, hello + allreduce)
-qsub pbs/debug_mpitest.pbs
-# production runs
-qsub pbs/run_{gcc,oneapi}_{1,2}node.pbs
-# monitor
-qstat -u $USER ;  tail -f logs/run-gcc_2node-<jobid>.log
-```
-
-| Concept | Open MPI (GCC image) | Intel MPI (oneAPI image) |
-|---|---|---|
-| Launcher | `mpirun` | `mpiexec` |
-| Replace ssh | `--prtemca plm_ssh_agent SCRIPT` | `-bootstrap ssh -bootstrap-exec SCRIPT` |
-| Pin ranks | `--map-by ppr:64:package --bind-to core` | `I_MPI_PIN_PROCESSOR_LIST=0-63,96-159` |
-| Network | `--mca pml ucx` | `FI_PROVIDER=verbs`, `I_MPI_FABRICS=shm:ofi` |
-| Show placement | `--report-bindings` | `I_MPI_DEBUG=5` |
+| Intel MPI crashes at 256 ranks with “UD endpoint … unhandled timeout” | default `mlx` provider | `FI_PROVIDER=verbs` |
+| Segfault or NaN check sum with `-numCells` 192, 576, 768, 960, 1152 | `upwindMpiCxx` needs power-of-two grid sizes | use 1024 (384 was also correct) |

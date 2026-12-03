@@ -23,7 +23,7 @@ cat "$W/hosts" > "$W/hostfile.impi"
 cat "$W/hosts" | tr '\n' ' '; echo
 
 # --- remote-shell replacement -------------------------------------------------------------
-# ssh between compute nodes is disabled on Cascade. mpirun/mpiexec run INSIDE the container,
+# ssh between compute nodes is disabled on Cascade. mpiexec runs INSIDE the container,
 # so they launch their per-node daemons with this wrapper instead of ssh: it uses the PBS
 # task-manager (pbsdsh, bind-mounted from /opt/pbs) to start `apptainer exec <daemon>` on
 # the target node.
@@ -67,7 +67,7 @@ oneapi)
 gcc)
   # Open MPI 5 (PRRTE). ppr:PPN/2:package puts PPN/2 ranks on every socket of every node,
   # bind-to core pins each rank to one physical core (both SMT siblings left to that rank).
-  LAUNCH="mpirun --hostfile $W/hostfile.ompi -n $NP --map-by ppr:$((PPN/2)):package --bind-to core --report-bindings \
+  LAUNCH="mpiexec --hostfile $W/hostfile.ompi -n $NP --map-by ppr:$((PPN/2)):package --bind-to core --report-bindings \
     --prtemca plm_ssh_agent $W/pbsdsh_exec.sh --prtemca plm_ssh_no_tree_spawn 1 \
     ${OMPI_MCA_ARGS---mca pml ucx --mca btl ^openib,tcp} $EXE $ARGS" ;;
 esac
