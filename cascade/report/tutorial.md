@@ -108,6 +108,7 @@ Two Apptainer habits appear in every command:
 
 * **`--cleanenv`** — by default Apptainer copies your host environment variables into the container, which can confuse the container's MPI. `--cleanenv` starts with a clean slate; you then pass explicitly only what is needed (with `--env NAME=value`).
 * **`-B <dir>` (bind mount)** — the container only sees directories you bind into it. *Anything the container must read or write must be bound.* A missing bind is the most common cause of "file not found" inside a container.
+  **Additional directories may be required.** Besides the working directory, bind anything your paths lead to. In particular, if `$TOP`, the images or the source are reached through a **symbolic link** (for example a path under your home directory that points into a project file system), the link is visible inside the container but its *target* is not, and you get "file not found" or a dangling link. Bind the file system that holds the target as well. On Cascade that was `-B /reannz`. Use a comma-separated list for several: `-B /reannz,"$TOP"`. Find out where a path really lives with `readlink -f <path>`.
 
 ## A3. Step 1 — Build the code inside each image
 
@@ -115,7 +116,7 @@ Compile *inside* the image so the code is linked against that image's MPI. The c
 
 ```bash
 mkdir -p "$BLD"
-apptainer exec --cleanenv -B "$TOP" "$SIF" bash -c "
+apptainer exec --cleanenv -B /reannz,"$TOP" "$SIF" bash -c "
   cd $BLD
   cmake $SRC -DCMAKE_BUILD_TYPE=Release -DOPT_FLAGS='<your optimisation flags>'
   make -j16 upwindMpiCxx
@@ -125,6 +126,7 @@ apptainer exec --cleanenv -B "$TOP" "$SIF" bash -c "
 * `apptainer exec IMAGE COMMAND` runs `COMMAND` inside the image.
 * Use one build directory per toolchain (`build-gcc`, `build-oneapi`); a binary built with one MPI must be run with that MPI.
 * Choose `<your optimisation flags>` for the CPU of your machine (Part C gives Cascade's).
+* `-B /reannz,"$TOP"` binds two things: `/reannz` (needed on Cascade because of a symbolic link, see A2) and your working directory. On another cluster replace `/reannz` with the file system your links point to, or drop it if you have no links.
 * `SRC`, `BLD` and `SIF` are the variables set in A2. Because they are expanded by your shell *before* `apptainer` starts, they must be exported (or set) in the shell that runs this command, and the directories must be under a path you bound with `-B`.
 * **No MPI compiler needs to be given to cmake.** Both images preset the compilers through the environment (`CXX=g++`/`CC=gcc` in the GCC image, `CXX=icpx`/`CC=icx` in the oneAPI image), and FIDIBench's `find_package(MPI)` then finds the MPI compiler wrapper on the image's `PATH`. On Cascade this gave `/opt/bisicles/openmpi/bin/mpicxx` in the GCC image and `/opt/intel/oneapi/mpi/2021.19/bin/mpiicpc` in the oneAPI image. Check what your build picked with `grep -E "^(CMAKE_CXX_COMPILER|MPI_CXX_COMPILER):" $BLD/CMakeCache.txt`. If your image doesn't preset the compilers, or has several MPIs installed, add `-DMPI_CXX_COMPILER=$(which mpicxx)` (inside the container) to pin it.
 
@@ -157,8 +159,8 @@ Use `lscpu` or `numactl -H` on a compute node to find your core numbering, numbe
 `mpitest/mpitest.c` is a tiny program: every rank prints its number and host name, then does an `MPI_Allreduce` and a ring exchange. Build it with each image's MPI compiler (`mpicc` for Open MPI and `mpiicx` for Intel MPI are typical names; check what your images provide, as I did not record the exact commands used originally):
 
 ```bash
-apptainer exec --cleanenv -B $TOP sifs/gcc/bisicles-deps.sif    mpicc  mpitest/mpitest.c -o mpitest/mpitest_gcc
-apptainer exec --cleanenv -B $TOP sifs/oneapi/bisicles-deps.sif mpiicx mpitest/mpitest.c -o mpitest/mpitest_oneapi
+apptainer exec --cleanenv -B /reannz,$TOP sifs/gcc/bisicles-deps.sif    mpicc  mpitest/mpitest.c -o mpitest/mpitest_gcc
+apptainer exec --cleanenv -B /reannz,$TOP sifs/oneapi/bisicles-deps.sif mpiicx mpitest/mpitest.c -o mpitest/mpitest_oneapi
 ```
 
 Run it on 2 nodes × 4 ranks (the scheduler-specific way is in Part B). **A correct result shows ranks on two different host names and a matching allreduce:**
@@ -208,7 +210,7 @@ Individual repeats are noisy (the slowest can be about 2× the fastest, even on 
 | Job is slow or hangs; all ranks print the same host | the launcher started every daemon on the first node | inspect the ssh-replacement script and its log (see Part B) |
 | `singularity: command not found` (Intel MPI) | Intel MPI added a `singularity exec` prefix | strip it, or unset `SINGULARITY_CONTAINER` / `APPTAINER_CONTAINER` |
 | `ssh: connect … refused` / `Permission denied` | launcher isn't using your replacement | check `--prtemca plm_ssh_agent` (Open MPI) or `-bootstrap-exec` (Intel MPI) |
-| Cannot find the executable or input in the container | directory not bind-mounted | add `-B <dir>` |
+| Cannot find the executable or input in the container | directory not bind-mounted, or reached through a symbolic link whose target is not bound | add `-B <dir>`; for a link, bind the file system holding its target (`readlink -f <path>`; `-B /reannz` on Cascade) |
 | Slow run, low bandwidth | fell back to TCP | confirm UCX / the libfabric provider in the logs |
 | Segfault or NaN check sum | application limits (e.g. grid size) | see the application notes; Part C lists what was found for `upwindMpiCxx` |
 
@@ -330,6 +332,8 @@ where `$LAUNCH` is the `mpiexec` command of Part C, with the wrapper given as th
 | | Open MPI | Intel MPI |
 |---|---|---|
 | Replace ssh | `--prtemca plm_ssh_agent pbsdsh_exec.sh --prtemca plm_ssh_no_tree_spawn 1` | `-bootstrap ssh -bootstrap-exec pbsdsh_exec.sh` |
+
+The job scripts in `pbs/` bind only `$TOP` (plus the two PBS directories), and ran correctly on Cascade because `$PBS_O_WORKDIR` is already the real path. If your paths go through symbolic links, add the extra bind (`-B /reannz,$TOP` on Cascade) to the `apptainer exec` lines in `build.pbs`, `run_common.sh` and the wrapper, as described in A2.
 
 ## B6. Step 5 — Submitting and finding the output
 
